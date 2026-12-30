@@ -1,0 +1,549 @@
+namespace bloodgrep
+
+// bloodgrep: a tiny ripgrep clone written in Blood (pre-alpha 0.0.28).
+// Pattern engine: literal fast path (SIMD first-byte scan) plus an honest
+// regex subset: . * + ? [class] [^class] \d \w \s ^ $ and \-escapes.
+// No alternation, groups, {m,n}, or backreferences yet -- Blood's std
+// has no regex module as of 0.0.28, so this matcher is hand-rolled.
+
+pub struct Atom {
+    kind: u8,
+    ch: u8,
+    neg: bool,
+    quant: u8,
+    ranges: Vec<u8>,
+}
+
+pub struct Pattern {
+    atoms: Vec<Atom>,
+    anchor_start: bool,
+    anchor_end: bool,
+    literal: Vec<u8>,
+    ignore_case: bool,
+}
+
+pub fn lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+pub fn is_word(b: u8) -> bool {
+    is_digit(b) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+pub fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+pub fn atom_matches(a: Atom, b: u8, ignore_case: bool) -> bool {
+    let hit = match a.kind {
+        0u8 => if ignore_case { lower(b) == lower(a.ch) } else { b == a.ch },
+        1u8 => true,
+        3u8 => is_digit(b),
+        4u8 => is_word(b),
+        5u8 => is_space(b),
+        _ => {
+            let bb = if ignore_case { lower(b) } else { b }
+            let found = false
+            let i: u64 = 0u64
+            while i + 1u64 < a.ranges.len() {
+                let lo = if ignore_case { lower(a.ranges[i]) } else { a.ranges[i] }
+                let hi = if ignore_case { lower(a.ranges[i + 1u64]) } else { a.ranges[i + 1u64] }
+                if bb >= lo && bb <= hi { found = true }
+                i += 2u64
+            }
+            found
+        },
+    }
+    if a.neg { !hit } else { hit }
+}
+
+pub fn match_here(p: Pattern, ti: u64, data: [u8], pos: u64) -> i64 {
+    if ti >= p.atoms.len() {
+        if p.anchor_end && pos != data.len() { return -1i64 }
+        return pos.to_i64()
+    }
+    let a = p.atoms[ti]
+    if a.quant == 0u8 {
+        if pos < data.len() && atom_matches(a, data[pos], p.ignore_case) {
+            return match_here(p, ti + 1u64, data, pos + 1u64)
+        }
+        return -1i64
+    }
+    let run: u64 = 0u64
+    while pos + run < data.len() && atom_matches(a, data[pos + run], p.ignore_case) {
+        run += 1u64
+    }
+    let min_run: u64 = if a.quant == 2u8 { 1u64 } else { 0u64 }
+    let take = run
+    while true {
+        if take >= min_run {
+            let end = match_here(p, ti + 1u64, data, pos + take)
+            if end >= 0i64 { return end }
+        }
+        if take == 0u64 { return -1i64 }
+        take -= 1u64
+    }
+    -1i64
+}
+
+pub fn find_byte(data: [u8], needle: u8, from: u64) -> i64 {
+    let n = data.len()
+    let i = from
+    let splat = std.simd.u8x32.splat(needle)
+    while i + 32u64 <= n {
+        let chunk = std.simd.u8x32.load(data, i)
+        let mask = std.simd.boolx32.bitmask(chunk == splat)
+        if mask != 0u32 {
+            let j: u64 = 0u64
+            while j < 32u64 {
+                if data[i + j] == needle { return (i + j).to_i64() }
+                j += 1u64
+            }
+        }
+        i += 32u64
+    }
+    while i < n {
+        if data[i] == needle { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+
+pub fn find_byte2(data: [u8], a: u8, b: u8, from: u64) -> i64 {
+    let n = data.len()
+    let i = from
+    let sa = std.simd.u8x32.splat(a)
+    let sb = std.simd.u8x32.splat(b)
+    while i + 32u64 <= n {
+        let chunk = std.simd.u8x32.load(data, i)
+        let mask = std.simd.boolx32.bitmask(chunk == sa) | std.simd.boolx32.bitmask(chunk == sb)
+        if mask != 0u32 {
+            let j: u64 = 0u64
+            while j < 32u64 {
+                if data[i + j] == a || data[i + j] == b { return (i + j).to_i64() }
+                j += 1u64
+            }
+        }
+        i += 32u64
+    }
+    while i < n {
+        if data[i] == a || data[i] == b { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+pub fn literal_at(p: Pattern, data: [u8], pos: u64) -> bool {
+    if pos + p.literal.len() > data.len() { return false }
+    let i: u64 = 0u64
+    while i < p.literal.len() {
+        let a = data[pos + i]
+        let b = p.literal[i]
+        let eq = if p.ignore_case { lower(a) == lower(b) } else { a == b }
+        if !eq { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn find_match(p: Pattern, data: [u8]) -> i64 {
+    if p.literal.len() > 0u64 && !p.anchor_start && !p.anchor_end {
+        let first = p.literal[0]
+        let from: u64 = 0u64
+        while true {
+            let at = if p.ignore_case && first >= 97u8 && first <= 122u8 { find_byte2(data, first, first - 32u8, from) } else { find_byte(data, first, from) }
+            if at < 0i64 { return -1i64 }
+            if literal_at(p, data, at.to_u64()) { return at }
+            from = at.to_u64() + 1u64
+        }
+    }
+    let start: u64 = 0u64
+    while start <= data.len() {
+        if match_here(p, 0u64, data, start) >= 0i64 { return start.to_i64() }
+        if p.anchor_start { return -1i64 }
+        start += 1u64
+    }
+    -1i64
+}
+
+pub fn match_end(p: Pattern, data: [u8], start: u64) -> u64 {
+    if p.literal.len() > 0u64 && !p.anchor_start && !p.anchor_end {
+        return start + p.literal.len()
+    }
+    let end = match_here(p, 0u64, data, start)
+    if end < 0i64 { start } else { end.to_u64() }
+}
+
+pub fn parse_pattern(text: str, ignore_case: bool) -> Pattern {
+    let bytes: [u8] = text
+    let atoms: Vec<Atom> = []
+    let literal: Vec<u8> = []
+    let plain = true
+    let anchor_start = false
+    let anchor_end = false
+    let i: u64 = 0u64
+    if bytes.len() > 0u64 && bytes[0] == 94u8 { anchor_start = true; plain = false; i = 1u64 }
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == 36u8 && i + 1u64 == bytes.len() {
+            anchor_end = true
+            plain = false
+            i += 1u64
+            continue
+        }
+        let atom = Atom { kind: 0u8, ch: c, neg: false, quant: 0u8, ranges: [] }
+        if c == 46u8 {
+            atom.kind = 1u8
+            plain = false
+            i += 1u64
+        } else if c == 92u8 && i + 1u64 < bytes.len() {
+            let e = bytes[i + 1u64]
+            plain = false
+            if e == 100u8 { atom.kind = 3u8 }
+            else if e == 119u8 { atom.kind = 4u8 }
+            else if e == 115u8 { atom.kind = 5u8 }
+            else if e == 68u8 { atom.kind = 3u8; atom.neg = true }
+            else if e == 87u8 { atom.kind = 4u8; atom.neg = true }
+            else if e == 83u8 { atom.kind = 5u8; atom.neg = true }
+            else { atom.ch = e; plain = true }
+            i += 2u64
+        } else if c == 91u8 {
+            plain = false
+            atom.kind = 2u8
+            i += 1u64
+            if i < bytes.len() && bytes[i] == 94u8 { atom.neg = true; i += 1u64 }
+            let first = true
+            while i < bytes.len() && (bytes[i] != 93u8 || first) {
+                first = false
+                if i + 2u64 < bytes.len() && bytes[i + 1u64] == 45u8 && bytes[i + 2u64] != 93u8 {
+                    atom.ranges.push(bytes[i])
+                    atom.ranges.push(bytes[i + 2u64])
+                    i += 3u64
+                } else {
+                    atom.ranges.push(bytes[i])
+                    atom.ranges.push(bytes[i])
+                    i += 1u64
+                }
+            }
+            if i < bytes.len() { i += 1u64 }
+        } else {
+            i += 1u64
+        }
+        if i < bytes.len() {
+            let q = bytes[i]
+            if q == 42u8 { atom.quant = 1u8; plain = false; i += 1u64 }
+            else if q == 43u8 { atom.quant = 2u8; plain = false; i += 1u64 }
+            else if q == 63u8 { atom.quant = 3u8; plain = false; i += 1u64 }
+        }
+        if atom.kind == 0u8 && atom.quant == 0u8 { literal.push(atom.ch) }
+        atoms.push(move atom)
+    }
+    if !plain { literal.clear() }
+    Pattern {
+        atoms: move atoms,
+        anchor_start: anchor_start,
+        anchor_end: anchor_end,
+        literal: move literal,
+        ignore_case: ignore_case,
+    }
+}
+
+pub struct Options {
+    ignore_case: bool,
+    count_only: bool,
+    files_only: bool,
+    color: bool,
+}
+
+pub struct Stats {
+    matches: u64,
+    files_searched: u64,
+}
+
+pub fn is_binary(data: [u8]) -> bool {
+    let limit = if data.len() < 8192u64 { data.len() } else { 8192u64 }
+    find_byte(data[0..limit], 0u8, 0u64) >= 0i64
+}
+
+pub fn search_bytes(
+    path: str,
+    data: [u8],
+    p: Pattern,
+    opts: Options,
+    mut out: std.bytes.Bytes,
+    mut stats: Stats,
+) {
+    if is_binary(data) { return }
+    stats.files_searched += 1u64
+    if p.literal.len() > 0u64 && !p.anchor_start && !p.anchor_end {
+        search_literal_fast(path, data, p, opts, mut out, mut stats)
+        return
+    }
+    let line_no: u64 = 1u64
+    let start: u64 = 0u64
+    let file_matches: u64 = 0u64
+    while start <= data.len() {
+        let end = start
+        while end < data.len() && data[end] != 10u8 { end += 1u64 }
+        let line = data[start..end]
+        if line.len() > 0u64 && line[line.len() - 1u64] == 13u8 {
+            line = line[0..line.len() - 1u64]
+        }
+        let at = find_match(p, line)
+        if at >= 0i64 {
+            file_matches += 1u64
+            stats.matches += 1u64
+            if !opts.count_only && !opts.files_only {
+                out.push_str(path)
+                out.push_str(":")
+                out.push_u64(line_no)
+                out.push_str(":")
+                if opts.color {
+                    let s = at.to_u64()
+                    let e = match_end(p, line, s)
+                    out.push_bytes(line[0..s])
+                    out.push_str("\u{1b}[1;31m")
+                    out.push_bytes(line[s..e])
+                    out.push_str("\u{1b}[0m")
+                    out.push_bytes(line[e..line.len()])
+                } else {
+                    out.push_bytes(line)
+                }
+                out.push_str("\n")
+            }
+        }
+        if end >= data.len() { break }
+        start = end + 1u64
+        line_no += 1u64
+    }
+    if opts.files_only && file_matches > 0u64 {
+        out.push_str(path)
+        out.push_str("\n")
+    }
+    if opts.count_only {
+        out.push_str(path)
+        out.push_str(":")
+        out.push_u64(file_matches)
+        out.push_str("\n")
+    }
+}
+
+
+pub fn search_literal_fast(
+    path: str,
+    data: [u8],
+    p: Pattern,
+    opts: Options,
+    mut out: std.bytes.Bytes,
+    mut stats: Stats,
+) {
+    let first = p.literal[0]
+    let from: u64 = 0u64
+    let scanned: u64 = 0u64
+    let line_no: u64 = 1u64
+    let file_matches: u64 = 0u64
+    let last_line_start: i64 = -1i64
+    while true {
+        let at = if p.ignore_case && first >= 97u8 && first <= 122u8 { find_byte2(data, first, first - 32u8, from) } else { find_byte(data, first, from) }
+        if at < 0i64 { break }
+        let pos = at.to_u64()
+        if literal_at(p, data, pos) {
+            while scanned < pos {
+                if data[scanned] == 10u8 { line_no += 1u64 }
+                scanned += 1u64
+            }
+            let ls = pos
+            while ls > 0u64 && data[ls - 1u64] != 10u8 { ls -= 1u64 }
+            if ls.to_i64() != last_line_start {
+                last_line_start = ls.to_i64()
+                file_matches += 1u64
+                stats.matches += 1u64
+                if !opts.count_only && !opts.files_only {
+                    let le = pos
+                    while le < data.len() && data[le] != 10u8 { le += 1u64 }
+                    let line = data[ls..le]
+                    if line.len() > 0u64 && line[line.len() - 1u64] == 13u8 {
+                        line = line[0..line.len() - 1u64]
+                    }
+                    out.push_str(path)
+                    out.push_str(":")
+                    out.push_u64(line_no)
+                    out.push_str(":")
+                    if opts.color {
+                        let ms = pos - ls
+                        let me = ms + p.literal.len()
+                        out.push_bytes(line[0..ms])
+                        out.push_str("\u{1b}[1;31m")
+                        out.push_bytes(line[ms..me])
+                        out.push_str("\u{1b}[0m")
+                        out.push_bytes(line[me..line.len()])
+                    } else {
+                        out.push_bytes(line)
+                    }
+                    out.push_str("\n")
+                }
+            }
+        }
+        from = pos + 1u64
+    }
+    if opts.files_only && file_matches > 0u64 {
+        out.push_str(path)
+        out.push_str("\n")
+    }
+    if opts.count_only {
+        out.push_str(path)
+        out.push_str(":")
+        out.push_u64(file_matches)
+        out.push_str("\n")
+    }
+}
+
+pub fn walk(
+    path: str,
+    p: Pattern,
+    opts: Options,
+    mut out: std.bytes.Bytes,
+    mut stats: Stats,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = try std.sys.Fs.list(path)
+    if entries.is_err() {
+        let data = try std.sys.Fs.read(path)
+        if data is .Ok(bytes) {
+            search_bytes(path, bytes, p, opts, mut out, mut stats)
+        }
+        return
+    }
+    let list = entries.ok() ?? []
+    for e in list {
+        if e.name == ".git" { continue }
+        let child = std.path.join(path, e.name)
+        if e.kind == .Dir {
+            walk(child, p, opts, mut out, mut stats)?
+        } else if e.kind == .File {
+            let data = try std.sys.Fs.read(child)
+            if data is .Ok(bytes) {
+                search_bytes(child, bytes, p, opts, mut out, mut stats)
+            }
+        }
+    }
+}
+
+pub fn usage() -> str {
+    "bloodgrep 0.1.0 -- a tiny ripgrep clone written in Blood\nusage: bloodgrep [OPTIONS] PATTERN [PATH...]\n  -i            ignore case\n  -n            show line numbers (default)\n  -c            count matching lines per file\n  -l            list files with matches only\n  --help        this help\n  --version     version\npattern: literal text, or regex subset . * + ? [class] [^class] \\d \\w \\s ^ $\npaths default to the current directory; .git and binary files are skipped.\n"
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let opts = Options { ignore_case: false, count_only: false, files_only: false, color: false }
+        let pattern_text = ""
+        let paths: Vec<str> = []
+        let seen_pattern = false
+        let ai: u64 = 0u64
+        while ai < args.len() {
+            let a = args[ai].clone()
+            ai += 1u64
+            if !seen_pattern && a == "--help" {
+                std.sys.Stdio.write_out(usage())?
+                return
+            } else if !seen_pattern && a == "--version" {
+                std.sys.Stdio.write_out("bloodgrep 0.1.0 (Blood 0.0.28)\n")?
+                return
+            } else if !seen_pattern && a == "-i" {
+                opts.ignore_case = true
+            } else if !seen_pattern && a == "-n" {
+            } else if !seen_pattern && a == "-c" {
+                opts.count_only = true
+            } else if !seen_pattern && a == "-l" {
+                opts.files_only = true
+            } else if !seen_pattern && a.starts_with("-") && a.len() > 1u64 {
+                let bs: [u8] = a
+                let j: u64 = 1u64
+                while j < bs.len() {
+                    if bs[j] == 105u8 { opts.ignore_case = true }
+                    else if bs[j] == 99u8 { opts.count_only = true }
+                    else if bs[j] == 108u8 { opts.files_only = true }
+                    else if bs[j] == 110u8 { }
+                    else {
+                        std.sys.Stdio.eprintln("bloodgrep: unknown flag ${a}")
+                        std.os.exit(2u8)
+                    }
+                    j += 1u64
+                }
+            } else if !seen_pattern {
+                pattern_text = a
+                seen_pattern = true
+            } else {
+                paths.push(a.clone())
+            }
+        }
+        if !seen_pattern {
+            std.sys.Stdio.eprintln(usage())
+            std.os.exit(2u8)
+        }
+        if paths.len() == 0u64 { paths.push(".") }
+        let mode = std.sys.ColorMode.parse("auto") ?? .Auto
+        opts.color = std.sys.ColorMode.is_enabled(mode, 1i32)
+        let p = parse_pattern(pattern_text, opts.ignore_case)
+        let out = std.bytes.Bytes.new()
+        let stats = Stats { matches: 0u64, files_searched: 0u64 }
+        let pi: u64 = 0u64
+        while pi < paths.len() {
+            let path = paths[pi].clone()
+            pi += 1u64
+            walk(path, p, opts, mut out, mut stats)?
+            if out.len() > 65536u64 {
+                std.sys.Stdio.write_out(out.view_of())?
+                out.clear()
+            }
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+        if stats.matches == 0u64 { std.os.exit(1u8) }
+    }
+}
+
+test "literal match" {
+    let p = parse_pattern("needle", false)
+    assert find_match(p, b"a needle in hay") == 2i64
+    assert find_match(p, b"nothing here") == -1i64
+}
+
+test "ignore case" {
+    let p = parse_pattern("Needle", true)
+    assert find_match(p, b"a NEEDLE here") == 2i64
+}
+
+test "regex subset" {
+    let p = parse_pattern("^err[0-9]+:", false)
+    assert find_match(p, b"err404: boom") == 0i64
+    assert find_match(p, b"xerr404: boom") == -1i64
+    let q = parse_pattern("colou?r", false)
+    assert find_match(q, b"color") == 0i64
+    assert find_match(q, b"colour") == 0i64
+    let r = parse_pattern("\\d+\\.\\d+", false)
+    assert find_match(r, b"pi is 3.14 ok") == 6i64
+    let s = parse_pattern("end$", false)
+    assert find_match(s, b"the end") == 4i64
+    assert find_match(s, b"ending") == -1i64
+}
+
+test "matcher agrees with literal scan" (seed: u64, mut random: std.Tape) {
+    let data: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 64u64 {
+        data.push(97u8 + (random.draw<u64>() % 3u64).to_u8())
+        i += 1u64
+    }
+    let p = parse_pattern("ab", false)
+    let at = find_match(p, data)
+    let naive: i64 = -1i64
+    let j: u64 = 0u64
+    while j + 1u64 < data.len() {
+        if data[j] == 97u8 && data[j + 1u64] == 98u8 { naive = j.to_i64(); break }
+        j += 1u64
+    }
+    assert at == naive
+}
